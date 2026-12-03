@@ -31,21 +31,50 @@ import qualified Data.ByteString.Char8                    as B8
 
 -- Perform the m-test on 'number'. Use `div` and `mod` to extract digits from
 -- the number; do not use `show`, as it is too slow.
+
+calculate :: Int -> Int -> Int
+calculate number mult
+  | number < 10 = number * mult
+  | otherwise = (number `mod` 10) * mult + calculate (number `div` 10) (mult + 1)
+
 mtest :: Int -> Int -> Bool
-mtest m number =
-  -- Implement the m-test here!
-  undefined
+mtest m number = ((calculate number 1) `mod` m) == 0
 
 
 -- -----------------------------------------------------------------------------
 -- 1. Counting mode (3pt)
 -- -----------------------------------------------------------------------------
 
-count :: Config -> IO Int
-count config = do
-  -- Implement count mode here!
-  undefined
+makeCountList :: Int -> Int -> Int -> Int -> [Int]
+makeCountList times jump lower upper = if times > 0 
+                                       then if calculation >= upper then makeCountList (times - 1) jump lower upper else calculation : (makeCountList (times - 1) jump lower upper)
+                                       else []
+  where calculation = lower + jump * (times - 1)
 
+casLoop :: IORef Int -> Ticket Int -> IO ()
+casLoop ref oldTicket = do let newValue = peekTicket oldTicket + 1
+                           (success, ticket) <- casIORef ref oldTicket newValue
+                           if success then return () else casLoop ref ticket
+                         
+countFunction :: IORef Int -> Int -> Int -> IO ()
+countFunction ref m number = if mtest m number 
+                             then do oldTicket <- readForCAS ref 
+                                     casLoop ref oldTicket
+                                     return ()
+                             else return ()
+
+countHelper :: Config -> IORef Int -> Int -> IO ()
+countHelper config ref number = mapM_ (countFunction ref (cfgModulus config)) (makeCountList times threads (lower + number) upper)
+  where times = (((upper - 1) - (lower + number)) `div` threads) + 1
+        threads = cfgThreads config
+        upper = cfgUpper config
+        lower = cfgLower config
+
+count :: Config -> IO Int
+count config = do ref <- newIORef 0
+                  forkThreads (cfgThreads config) (countHelper config ref)
+                  value <- readIORef ref
+                  return value
 
 -- -----------------------------------------------------------------------------
 -- 2. List mode (3pt)
