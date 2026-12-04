@@ -13,7 +13,7 @@ module IBAN (
 
 import Control.Concurrent
 import Crypto.Hash.SHA1
-import Data.Atomics                                       ( readForCAS, casIORef, peekTicket )
+import Data.Atomics                                       ( readForCAS, casIORef, peekTicket, Ticket )
 import Data.IORef
 import Data.List                                          ( elemIndex )
 import Data.Word
@@ -51,20 +51,20 @@ makeCountList times jump lower upper = if times > 0
                                        else []
   where calculation = lower + jump * (times - 1)
 
-casLoop :: IORef Int -> Ticket Int -> IO ()
-casLoop ref oldTicket = do let newValue = peekTicket oldTicket + 1
-                           (success, ticket) <- casIORef ref oldTicket newValue
-                           if success then return () else casLoop ref ticket
+casLoop :: IORef Int -> Ticket Int -> Int -> IO ()
+casLoop ref oldTicket acc = do let newValue = peekTicket oldTicket + acc
+                               (success, ticket) <- casIORef ref oldTicket newValue
+                               if success then return () else casLoop ref ticket acc
                          
-countFunction :: IORef Int -> Int -> Int -> IO ()
-countFunction ref m number = if mtest m number 
-                             then do oldTicket <- readForCAS ref 
-                                     casLoop ref oldTicket
-                                     return ()
-                             else return ()
+countFunction :: Int -> Int -> Int
+countFunction m number = if mtest m number then 1 else 0
 
 countHelper :: Config -> IORef Int -> Int -> IO ()
-countHelper config ref number = mapM_ (countFunction ref (cfgModulus config)) (makeCountList times threads (lower + number) upper)
+countHelper config ref number = let numList = map (countFunction (cfgModulus config)) (makeCountList times threads (lower + number) upper)
+                                    sumList = sum numList
+                                in sumList `seq` do 
+                                      oldTicket <- readForCAS ref 
+                                      casLoop ref oldTicket sumList
   where times = (((upper - 1) - (lower + number)) `div` threads) + 1
         threads = cfgThreads config
         upper = cfgUpper config
@@ -80,12 +80,24 @@ count config = do ref <- newIORef 0
 -- 2. List mode (3pt)
 -- -----------------------------------------------------------------------------
 
+listHelper :: Handle -> Int -> MVar Int -> MVar Int -> Int -> Int -> IO ()
+listHelper handle m mvarCurrent mvarSequence upper number = do testValue <- takeMVar mvarCurrent
+                                                               if testValue >= upper
+                                                               then do putMVar mvarCurrent testValue
+                                                               else do putMVar mvarCurrent (testValue + 1)
+                                                                       if mtest m testValue
+                                                                       then do sequence <- takeMVar mvarSequence
+                                                                               hPutStrLn handle ((show sequence) ++ " " ++ (show testValue))
+                                                                               putMVar mvarSequence (sequence + 1)
+                                                                               listHelper handle m mvarCurrent mvarSequence upper number
+                                                                       else do listHelper handle m mvarCurrent mvarSequence upper number
+                                        
 list :: Handle -> Config -> IO ()
-list handle config = do
-  -- Implement list mode here!
-  -- Remember to use "hPutStrLn handle" to write your output.
-  undefined
-
+list handle config = do mvarCurrent <- newEmptyMVar
+                        mvarSequence <- newEmptyMVar
+                        putMVar mvarSequence 1
+                        putMVar mvarCurrent (cfgLower config)
+                        forkThreads (cfgThreads config) (listHelper handle (cfgModulus config) mvarCurrent mvarSequence (cfgUpper config))
 
 -- -----------------------------------------------------------------------------
 -- 3. Search mode (4pt)
