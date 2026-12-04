@@ -59,16 +59,16 @@ casLoop ref oldTicket acc = do let newValue = peekTicket oldTicket + acc
 countFunction :: Int -> Int -> Int
 countFunction m number = if mtest m number then 1 else 0
 
+countLoop :: Int -> Int -> Int -> Int -> Int -> Int
+countLoop m jump lower upper acc 
+  | lower >= upper = acc
+  | otherwise = let add = countFunction m lower
+                in countLoop m jump (lower + jump) upper (acc + add)
+
 countHelper :: Config -> IORef Int -> Int -> IO ()
-countHelper config ref number = let numList = map (countFunction (cfgModulus config)) (makeCountList times threads (lower + number) upper)
-                                    sumList = sum numList
-                                in sumList `seq` do 
-                                      oldTicket <- readForCAS ref 
-                                      casLoop ref oldTicket sumList
-  where times = (((upper - 1) - (lower + number)) `div` threads) + 1
-        threads = cfgThreads config
-        upper = cfgUpper config
-        lower = cfgLower config
+countHelper config ref number = do let total = countLoop (cfgModulus config) (cfgThreads config) (cfgLower config + number) (cfgUpper config) 0
+                                   oldTicket <- readForCAS ref 
+                                   casLoop ref oldTicket total
 
 count :: Config -> IO Int
 count config = do ref <- newIORef 0
@@ -103,11 +103,82 @@ list handle config = do mvarCurrent <- newEmptyMVar
 -- 3. Search mode (4pt)
 -- -----------------------------------------------------------------------------
 
-search :: Config -> ByteString -> IO (Maybe Int)
-search config query = do
-  -- Implement search mode here!
-  undefined
+data Queue a = Queue (MVar (List a)) (MVar (List a))
+type List a = MVar (Item a)
+data Item a = Item a (List a)
+data Range a = Range a a deriving Eq
 
+newQueue :: IO (Queue a)
+newQueue = do hole <- newEmptyMVar
+              readLock <- newMVar hole
+              writeLock <- newMVar hole
+              return (Queue readLock writeLock)
+
+enqueue :: Queue a -> a -> IO ()
+enqueue (Queue _ writeLock) val = do newHole <- newEmptyMVar
+                                     let item = Item val newHole
+                                     oldHole <- takeMVar writeLock
+                                     putMVar oldHole item
+                                     putMVar writeLock newHole
+
+dequeue :: Queue a -> IO a
+dequeue (Queue readLock _) = do firstList <- takeMVar readLock
+                                (Item val newList) <- takeMVar firstList
+                                putMVar readLock newList
+                                return val
+
+takeRange :: Int -> Int -> [Int]
+takeRange lower times 
+  | times <= 0 = []
+  | otherwise = lower : takeRange (lower + 1) (times - 1)
+
+splitList :: Int -> Int -> (Maybe (Range Int), Maybe (Range Int))
+splitList lower numItems = (Just (Range lower (lower + split)), Just (Range (lower + split) (lower + numItems)))
+  where split = numItems `div` 2
+
+evaluateSearch :: Int -> ByteString -> Int -> Maybe Int
+evaluateSearch m query number = if mtest m number 
+                                then if checkHash query (show number)
+                                     then Just number
+                                     else Nothing
+                                else Nothing
+
+firstJust :: [Maybe Int] -> Maybe Int
+firstJust []           = Nothing
+firstJust (Nothing:xs) = firstJust xs
+firstJust (result:_)   = result
+
+searchHelper :: MVar (Maybe Int) -> Queue (Maybe (Range Int)) -> Int -> ByteString -> Int -> IO ()
+searchHelper result queue m query id = do range <- dequeue queue
+                                          if range == Nothing 
+                                          then do enqueue queue Nothing
+                                          else let Just (Range lower upper) = range
+                                                   numItems = upper - lower
+                                                   numTake = 4
+                                                   (evaluateList, (rangeLeft, rangeRight)) = if numItems <= numTake
+                                                                                             then (takeRange lower numItems, (Nothing, Nothing))
+                                                                                             else (takeRange lower numTake, splitList (lower + numTake) (numItems - numTake))
+                                                   evaluatedList = map (evaluateSearch m query) evaluateList
+                                                   newResult = firstJust evaluatedList
+                                               in do if rangeLeft == Nothing
+                                                     then if rangeRight == Nothing
+                                                          then enqueue queue Nothing
+                                                          else enqueue queue rangeRight
+                                                     else do enqueue queue rangeLeft
+                                                             enqueue queue rangeRight
+                                                     if newResult == Nothing
+                                                     then searchHelper result queue m query id
+                                                     else do maybe <- takeMVar result
+                                                             putMVar result newResult
+                                       
+search :: Config -> ByteString -> IO (Maybe Int)
+search config query = do queue <- newQueue
+                         enqueue queue (Just (Range (cfgLower config) (cfgUpper config)))
+                         result <- newEmptyMVar
+                         putMVar result Nothing
+                         forkThreads (cfgThreads config) (searchHelper result queue (cfgModulus config) query)
+                         resultValue <- takeMVar result
+                         return resultValue                       
 
 -- -----------------------------------------------------------------------------
 -- Starting framework
